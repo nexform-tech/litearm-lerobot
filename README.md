@@ -12,7 +12,9 @@ changes to LeRobot tooling.
 LeRobot Robot API ──→ LiteArmRobot ──→ litearm.Arm ──→ USB CDC ──→ STM32 ──→ motors
 ```
 
-> Full developer guide & API reference: [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md)
+> Quickstart: [docs/QUICKSTART.md](docs/QUICKSTART.md)
+> · Full operator guide: [docs/OPERATOR_GUIDE.md](docs/OPERATOR_GUIDE.md)
+> · Developer guide: [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md)
 > · 中文文档：[README.zh-CN.md](README.zh-CN.md)
 
 ---
@@ -45,9 +47,11 @@ evaluation scripts — can drive a LiteArm unchanged.
 
 | Concern | Implementation |
 |---|---|
-| Robot type name | `"litearm"` (registered in LeRobot's config registry) |
-| Observation | `{"observation.state": [q0..q6]}` — 7 absolute joint positions |
-| Action | `{"action": [q0..q6]}` — 7 joint position targets |
+| Distribution / plugin name | `lerobot_robot_litearm` (auto-discovered by LeRobot CLI) |
+| Robot type names | `"litearm"` (7-DOF arm + optional gripper/cameras), `"litearm_grip_camera"` (strict 8-D policy adapter) |
+| Teleoperator type name | `"litearm_leader"` (zero-gravity leader arm + optional gripper key trigger) |
+| Observation | `{"joint1.pos": float, ..., "joint7.pos": float}` (+ optional `"gripper.pos"`, camera frames) |
+| Action | `{"joint1.pos": float, ..., "joint7.pos": float}` (+ optional `"gripper.pos"`) |
 | Calibration | No-op — the arm reports absolute encoder positions, no homing |
 | Motion | `arm.joint_follow (0x08)` via a background servo loop |
 | Backend | `litearm.Arm` → USB CDC (`1d50:606f`) → STM32 → motors |
@@ -72,8 +76,8 @@ The LiteArm reports **absolute** joint positions from the arm controller, so
 ## Installation
 
 ```bash
-pip install litearm-lerobot            # release install
-pip install -e .                       # development install (from this directory)
+pip install -e .                       # arm + cameras + LiteArmLeader teleop
+pip install -e ".[gripper]"            # also install LiteGrip CAN gripper support
 ```
 
 If you use a dedicated LeRobot environment, install into it instead:
@@ -91,16 +95,17 @@ python -m pytest tests/ -q
 ## Quick start
 
 ```python
-from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig
+from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig, joint_names_for
 
 # port=None finds the CDC port by VID:PID 1d50:606f.
 with LiteArmRobot(LiteArmRobotConfig(port=None)) as robot:
-    obs = robot.get_observation()             # {"observation.state": [q0..q6]}
-    print(robot.observation_features)         # {"observation.state": (7,)}
+    obs = robot.get_observation()             # {"joint1.pos": q0, ..., "joint7.pos": q6}
+    print(robot.observation_features)         # {"joint1.pos": float, ..., "joint7.pos": float}
 
-    q = list(obs["observation.state"])        # read the pose the arm is in
-    q[0] += 0.05                              # then offset from it
-    robot.send_action({"action": q})          # non-blocking
+    names = joint_names_for(robot.config.num_joints)
+    action = {k: obs[k] for k in names}       # read the pose the arm is in
+    action[names[0]] += 0.05                  # then offset from it
+    robot.send_action(action)                 # non-blocking
 ```
 
 `LiteArmRobot` is registered with LeRobot's config registry under the name
@@ -162,23 +167,24 @@ numbers between boots; leave `port=None` and let the SDK match `VID:PID 1d50:606
 
 ## Observation / action loop
 
-Both vectors are the **seven absolute joint positions** reported by the arm
-controller. The observation/action features are:
+Both observation and action use LeRobot's flat per-joint dictionary schema (plus
+optional `"gripper.pos"` in radians when `gripper.enabled=True`, and camera images
+when `cameras` is configured):
 
 ```text
-observation_features = {"observation.state": (7,)}
-action_features      = {"action": (7,)}
+observation_features = {"joint1.pos": float, ..., "joint7.pos": float}
+action_features      = {"joint1.pos": float, ..., "joint7.pos": float}
 ```
 
 ```python
 while not done:
-    obs = robot.get_observation()          # {"observation.state": [q0..q6]}
-    action = policy(obs["observation.state"])
-    robot.send_action({"action": action})
+    obs = robot.get_observation()          # {"joint1.pos": q0, ..., "joint7.pos": q6}
+    action = policy(obs)
+    robot.send_action(action)
 ```
 
-`send_action` validates the input (the `"action"` key must exist and hold exactly
-`num_joints` values) and then does three things:
+`send_action` validates the input (every `joint{i}.pos` key — and `"gripper.pos"`
+when gripper is enabled — must exist and hold finite floats) and then does three things:
 
 - Clamps the target into the soft limits read from the firmware. A clamped axis
   is logged with its name and the original value.
@@ -197,36 +203,42 @@ That loop is why a LeRobot policy loop never stalls. No call blocks on motion.
 
 ## Record a dataset
 
-`LeRobotDataset` requires **full feature specs**, not the shorthand returned by
-`observation_features`:
+`LeRobotDataset` requires **full feature specs**. Use LeRobot's
+`hw_to_dataset_features()` and `build_dataset_frame()` helpers to convert the
+flat `observation_features` / `action_features` dictionaries:
 
 ```python
 from pathlib import Path
-import numpy as np
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig
+from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features
+from lerobot.utils.constants import ACTION, OBS_STR
+from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig, joint_names_for
 
-robot = LiteArmRobot(LiteArmRobotConfig())
-robot.connect()
-
-features = {
-    "observation.state": {"dtype": "float32", "shape": (robot.config.num_joints,)},
-    "action": {"dtype": "float32", "shape": (robot.config.num_joints,)},
-}
-dataset = LeRobotDataset.create(
-    repo_id="litearm_demo", fps=30,
-    root=Path("data") / "litearm_demo",          # this directory must NOT exist
-    robot_type=robot.name, features=features, use_videos=False,
-)
-dataset.episode_buffer = dataset.create_episode_buffer()
-obs = robot.get_observation()
-dataset.add_frame({
-    "observation.state": np.asarray(obs["observation.state"], dtype=np.float32),
-    "action": np.asarray(obs["observation.state"], dtype=np.float32),
-    "task": "push",
-})
-dataset.save_episode()
-robot.disconnect()
+with LiteArmRobot(LiteArmRobotConfig()) as robot:
+    obs_features = hw_to_dataset_features(
+        robot.observation_features, OBS_STR, use_video=False
+    )
+    act_features = hw_to_dataset_features(
+        robot.action_features, ACTION, use_video=False
+    )
+    dataset = LeRobotDataset.create(
+        repo_id="litearm_demo",
+        fps=30,
+        root=Path("data") / "litearm_demo",      # this directory must NOT exist
+        robot_type=robot.name,
+        features={**obs_features, **act_features},
+        use_videos=False,
+    )
+    dataset.episode_buffer = dataset.create_episode_buffer()
+    obs = robot.get_observation()
+    names = joint_names_for(robot.config.num_joints)
+    sent = robot.send_action({k: obs[k] for k in names})
+    dataset.add_frame({
+        **build_dataset_frame(obs_features, obs, prefix=OBS_STR),
+        **build_dataset_frame(act_features, sent, prefix=ACTION),
+        "task": "push",
+    })
+    dataset.save_episode()
 ```
 
 Key points:
@@ -244,18 +256,47 @@ The ready-made recording script is
 
 ## LeRobot CLI integration
 
-LeRobot builds robots through `lerobot.robots.utils.make_robot_from_config`, an
-internal if/elif chain over the built-in robot names — `litearm` is not in it by
-default. `litearm_lerobot.utils.register()` monkey-patches that function to add
-the `litearm` branch:
+This package installs under the distribution name **`lerobot_robot_litearm`**,
+which matches LeRobot's third-party plugin discovery prefix
+(`lerobot_robot_*`). LeRobot 0.4.x provides split `lerobot-*` entry points (there
+is no `lerobot` meta-command): `lerobot-info`, `lerobot-find-port`,
+`lerobot-find-cameras`, `lerobot-teleoperate`, `lerobot-record`,
+`lerobot-replay`, and `lerobot-calibrate`.
 
-```python
-from litearm_lerobot.utils import register
-register()            # idempotent; call once at program startup
+Because both follower and leader LiteArms expose VID:PID `1d50:606f` (and
+`find_cdc_port()` only returns the first match), bind stable
+`/dev/serial/by-id/...` (or `/dev/serial/by-path/...`) paths instead of
+`/dev/ttyACM*` in two-arm sessions. For full step-by-step instructions on dual
+CDC binding, V4L2 multi-node camera selection, and SocketCAN `can0` setup, see
+[docs/QUICKSTART.md](docs/QUICKSTART.md) and
+[docs/OPERATOR_GUIDE.md](docs/OPERATOR_GUIDE.md).
+
+```bash
+# Teleoperate follower LiteArm from a zero-gravity leader LiteArm
+lerobot-teleoperate \
+  --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower \
+  --teleop.type=litearm_leader --teleop.port=/dev/serial/by-id/<leader> --teleop.id=leader
+
+# Record a dataset with camera + LiteGrip gripper
+# Note: both robot.gripper.enabled and teleop.gripper_enabled default to false,
+# and can0 must already be UP at 1 Mbit/s.
+lerobot-record \
+  --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower \
+  --robot.gripper.enabled=true --robot.gripper.channel=can0 \
+  --robot.cameras="{front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
+  --teleop.type=litearm_leader --teleop.port=/dev/serial/by-id/<leader> --teleop.gripper_enabled=true \
+  --dataset.repo_id=local/litearm_demo --dataset.single_task="pick and place"
+
+# Replay a recorded episode or calibrate (no-op check)
+lerobot-replay --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower --dataset.repo_id=local/litearm_demo
+lerobot-calibrate --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower
 ```
 
-After that, any config whose `type` is `litearm` resolves to
-`LiteArmRobot`. Programmatic use (the Quick Start path) needs no patching.
+To use `--robot.cameras`, run `lerobot-find-cameras` first (some multi-node
+cameras such as Orbbec Gemini 305 expose non-color/metadata nodes that log
+timeouts; pass only the working YUYV/MJPG color node index or path). For custom
+Python entrypoints that do not call `register_third_party_plugins()`,
+`litearm_lerobot.utils.register()` remains available as an idempotent helper.
 
 ## Examples
 
@@ -292,8 +333,8 @@ first step. Each example's options are described in
 | `RuntimeError: LiteArmRobot is not connected` | Call `robot.connect()` before `get_observation()`/`send_action()`. |
 | `RuntimeError: No robot state received yet` | The link is up but no state frame has arrived yet. Retry after a moment. |
 | `RuntimeError: 伺服环已停（joint_follow 下发失败）：...` | The servo loop died and the arm is no longer under control. The message carries the original error. Reconnect and check the link. |
-| `ValueError: action must have 7 joints, got N` | The action vector must contain exactly `num_joints` values. |
-| `ValueError: action dict must contain an 'action' key` | `send_action` expects `{"action": [..]}`. |
+| `ValueError: action is missing required keys: [...]` | `send_action` expects flat keys `{"joint1.pos": ..., ..., "joint7.pos": ...}` (plus `"gripper.pos"` when `gripper.enabled=True`). |
+| `ValueError: NonFiniteTarget` / `must be finite` | Action contains `NaN` or `Inf`. Ensure all joint and gripper values are finite floats. |
 | `ValueError: 关节数不符：固件报 1，配置是 7` | The firmware reports a different joint count than `num_joints`. The 1J bench board reports `1`; a 7J arm reports `7`. |
 | `enable()` fails on connect | A direct link cannot be read-only, so this means the arm is not answering. Check the power and the CDC cable. |
 | Dataset already exists at `<root>` | `LeRobotDataset.create` refuses to overwrite. Pick a new `--repo-id` or delete the directory. |
@@ -302,14 +343,19 @@ first step. Each example's options are described in
 
 ```text
 litearm-lerobot/
-├── pyproject.toml             package metadata + pytest config
+├── pyproject.toml             package metadata (lerobot_robot_litearm) + pytest config
+├── src/lerobot_robot_litearm/
+│   └── __init__.py            LeRobot CLI plugin entrypoint (re-exports litearm_lerobot)
 ├── src/litearm_lerobot/
-│   ├── __init__.py            public API (LiteArmRobot, LiteArmRobotConfig, register)
-│   ├── config.py              LiteArmRobotConfig (LeRobot RobotConfig subclass)
-│   ├── robot.py               LiteArmRobot — the LeRobot Robot implementation
+│   ├── __init__.py            public API
+│   ├── config.py              LiteArmRobotConfig (with cameras & LiteGrip options)
+│   ├── robot.py               LiteArmRobot — LeRobot Robot implementation
+│   ├── grip_camera_robot.py   LiteArmGripCameraRobot — strict 8-D policy adapter
+│   ├── gripper.py             LiteGripController — CAN gripper worker
+│   ├── teleop.py              LiteArmLeader — zero-g leader arm Teleoperator
 │   ├── servo.py               ServoLoop (background thread), the single _send()
 │   ├── safety.py              soft-limit read + clamp + rate-limited reference
-│   └── utils.py               register() — LeRobot factory monkey-patch
+│   └── utils.py               register() — optional LeRobot factory helper
 ├── examples/
 │   ├── 01_read_observation.py
 │   ├── 02_send_action.py
@@ -317,14 +363,24 @@ litearm-lerobot/
 │   └── README.md / README.zh-CN.md
 ├── tests/                     mock unit tests (no hardware)
 └── docs/
+    ├── QUICKSTART.md
+    ├── QUICKSTART.zh-CN.md
+    ├── OPERATOR_GUIDE.md
+    ├── OPERATOR_GUIDE.zh-CN.md
     ├── DEVELOPER_GUIDE.md
     └── DEVELOPER_GUIDE.zh-CN.md
 ```
 
 ## Documentation & license
 
+- One-page quickstart (install → bind ports → teleop → record):
+  [docs/QUICKSTART.md](docs/QUICKSTART.md)
+- Full operator guide (dual CDC ports, cameras, LiteGrip CAN, recording, replay):
+  [docs/OPERATOR_GUIDE.md](docs/OPERATOR_GUIDE.md)
 - Developer guide & API reference (interface details, dataset recording, CLI
   integration internals): [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md)
 - 中文使用说明：[README.zh-CN.md](README.zh-CN.md)
+- 中文快速上手：[docs/QUICKSTART.zh-CN.md](docs/QUICKSTART.zh-CN.md)
+- 中文操作手册：[docs/OPERATOR_GUIDE.zh-CN.md](docs/OPERATOR_GUIDE.zh-CN.md)
 - 中文开发指南：[docs/DEVELOPER_GUIDE.zh-CN.md](docs/DEVELOPER_GUIDE.zh-CN.md)
 - License: see `pyproject.toml` (`LicenseRef-Proprietary`).
